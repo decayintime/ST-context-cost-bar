@@ -3,15 +3,17 @@
   const LOG_STORE_KEY = 'ccb_usage_logs_v1';
 
   const DEFAULT_SETTINGS = {
-    inputRate: 0.50,      // $ per 1M uncached input tokens
-    cachedRate: 0.05,     // $ per 1M cached input tokens
-    outputRate: 1.50,     // $ per 1M output tokens
-    contextOverride: 0,   // 0 = auto-detect from SillyTavern maxContext
+    inputRate: 0.20,      // $ per 1M uncached input tokens
+    cachedRate: 0.02,     // $ per 1M cached input tokens
+    outputRate: 0.60,     // $ per 1M output tokens
+    idrRate: 18420,       // USD -> IDR multiplier (set 0 to show USD)
+    contextOverride: 0,   // 0 = auto-detect from active preset
     warnPct: 75,
     dangerPct: 90,
   };
 
   let lastPromptMessages = [];
+  let lastKnownContextTokens = 0;
   let pendingTurn = null;
   let usageLogs = [];
 
@@ -24,12 +26,12 @@
     if (!ctx.extensionSettings[EXT_KEY]) {
       ctx.extensionSettings[EXT_KEY] = { ...DEFAULT_SETTINGS };
     }
-    return Object.assign(DEFAULT_SETTINGS, ctx.extensionSettings[EXT_KEY]);
+    return Object.assign({}, DEFAULT_SETTINGS, ctx.extensionSettings[EXT_KEY]);
   }
 
-  function saveSettings() {
+  function saveSettings(updated) {
     const ctx = getCtx();
-    ctx.extensionSettings[EXT_KEY] = { ...getSettings() };
+    ctx.extensionSettings[EXT_KEY] = { ...getSettings(), ...updated };
     ctx.saveSettingsDebounced?.();
   }
 
@@ -52,16 +54,10 @@
   }
 
   async function persistLogs() {
-    // Keep the most recent 2,000 turns to stay fast on mobile
-    if (usageLogs.length > 2000) {
-      usageLogs = usageLogs.slice(-2000);
-    }
+    if (usageLogs.length > 2000) usageLogs = usageLogs.slice(-2000);
     const lf = getLocalForage();
-    if (lf) {
-      await lf.setItem(LOG_STORE_KEY, usageLogs);
-    } else {
-      localStorage.setItem(LOG_STORE_KEY, JSON.stringify(usageLogs));
-    }
+    if (lf) await lf.setItem(LOG_STORE_KEY, usageLogs);
+    else localStorage.setItem(LOG_STORE_KEY, JSON.stringify(usageLogs));
   }
 
   function flattenContent(content) {
@@ -85,15 +81,20 @@
     return Math.ceil(text.length / 3.8);
   }
 
+  // Auto-reads Chat Completion preset context first, then DOM slider, then fallback
   function getMaxContext() {
     const s = getSettings();
     if (Number(s.contextOverride) > 0) return Number(s.contextOverride);
+
     const ctx = getCtx();
-    return (
-      Number(ctx.maxContext) ||
-      Number(ctx.chatCompletionSettings?.openai_max_context) ||
-      32768
-    );
+    const oaiCtx = Number(ctx.chatCompletionSettings?.openai_max_context);
+    if (oaiCtx > 0) return oaiCtx;
+
+    const domVal = Number(document.getElementById('openai_max_context')?.value);
+    if (domVal > 0) return domVal;
+
+    const ctxFnVal = typeof ctx.maxContext === 'function' ? Number(ctx.maxContext()) : Number(ctx.maxContext);
+    return ctxFnVal > 0 ? ctxFnVal : 32768;
   }
 
   function getTodayStr() {
@@ -106,12 +107,18 @@
     return String(num);
   }
 
-  function formatCost(val) {
-    if (val < 0.01 && val > 0) return `$${val.toFixed(4)}`;
-    return `$${val.toFixed(3)}`;
+  function formatMoney(usdVal) {
+    const s = getSettings();
+    const rate = Number(s.idrRate || 0);
+    if (rate > 0) {
+      const rp = usdVal * rate;
+      return `Rp${rp.toLocaleString('id-ID', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+    }
+    if (usdVal < 0.01 && usdVal > 0) return `$${usdVal.toFixed(4)}`;
+    return `$${usdVal.toFixed(3)}`;
   }
 
-  function calcCost(uncachedIn, cachedIn, outTokens) {
+  function calcCostUsd(uncachedIn, cachedIn, outTokens) {
     const s = getSettings();
     return (
       (uncachedIn / 1_000_000) * Number(s.inputRate || 0) +
@@ -134,17 +141,17 @@
         <div class="ccb-grid">
           <div class="ccb-stat">
             <div class="ccb-stat-label">Last Turn</div>
-            <div class="ccb-stat-val" id="ccb-stat-last">$0.000</div>
+            <div class="ccb-stat-val" id="ccb-stat-last">Rp0</div>
             <div class="ccb-stat-sub" id="ccb-stat-last-tok">0 in / 0 out</div>
           </div>
           <div class="ccb-stat">
             <div class="ccb-stat-label">This Chat</div>
-            <div class="ccb-stat-val" id="ccb-stat-chat">$0.000</div>
+            <div class="ccb-stat-val" id="ccb-stat-chat">Rp0</div>
             <div class="ccb-stat-sub" id="ccb-stat-chat-turns">0 turns</div>
           </div>
           <div class="ccb-stat">
             <div class="ccb-stat-label">Today</div>
-            <div class="ccb-stat-val" id="ccb-stat-today">$0.000</div>
+            <div class="ccb-stat-val" id="ccb-stat-today">Rp0</div>
             <div class="ccb-stat-sub" id="ccb-stat-cache-rate">Cache: —</div>
           </div>
         </div>
@@ -163,7 +170,11 @@
             <input type="number" step="0.01" min="0" id="ccb-out-rate" value="${s.outputRate}">
           </div>
           <div class="ccb-field">
-            <label>Context Limit (0 = auto)</label>
+            <label>USD → IDR (0 = $)</label>
+            <input type="number" step="100" min="0" id="ccb-idr-rate" value="${s.idrRate}">
+          </div>
+          <div class="ccb-field" style="grid-column: span 2;">
+            <label>Context Limit (0 = auto from preset)</label>
             <input type="number" step="1000" min="0" id="ccb-ctx-override" value="${s.contextOverride}">
           </div>
         </div>
@@ -181,7 +192,7 @@
             <span id="ccb-cache-badge" class="ccb-badge idle">CACHE —</span>
           </div>
           <div class="ccb-meta-right">
-            <span id="ccb-cost-text">Today: $0.000</span>
+            <span id="ccb-cost-text">Today: Rp0</span>
           </div>
         </div>
         <div id="ccb-track">
@@ -194,22 +205,25 @@
 
     document.getElementById('ccb-bar-trigger').addEventListener('click', () => {
       document.getElementById('ccb-drawer').classList.toggle('open');
+      updateContextBar();
       renderStats();
     });
 
     const bindInput = (id, key) => {
-      document.getElementById(id).addEventListener('change', (e) => {
-        const settings = getSettings();
-        settings[key] = parseFloat(e.target.value) || 0;
-        saveSettings();
+      const el = document.getElementById(id);
+      const handler = (e) => {
+        saveSettings({ [key]: parseFloat(e.target.value) || 0 });
         updateContextBar();
         renderStats();
-      });
+      };
+      el.addEventListener('input', handler);
+      el.addEventListener('change', handler);
     };
 
     bindInput('ccb-in-rate', 'inputRate');
     bindInput('ccb-cache-rate', 'cachedRate');
     bindInput('ccb-out-rate', 'outputRate');
+    bindInput('ccb-idr-rate', 'idrRate');
     bindInput('ccb-ctx-override', 'contextOverride');
 
     document.getElementById('ccb-clear-today-btn').addEventListener('click', async () => {
@@ -238,8 +252,11 @@
     const maxCtx = getMaxContext();
     let used = overrideTokens;
 
-    if (used === null) {
-      // Quick estimate from current chat messages when idle
+    if (used !== null) {
+      lastKnownContextTokens = used;
+    } else if (lastKnownContextTokens > 0) {
+      used = lastKnownContextTokens;
+    } else {
       const ctx = getCtx();
       const chat = ctx.chat || [];
       used = chat.reduce((sum, m) => {
@@ -294,29 +311,27 @@
     const avgCachePct = totalInToday > 0 ? Math.round((totalCachedToday / totalInToday) * 100) : 0;
 
     const costText = document.getElementById('ccb-cost-text');
-    if (costText) costText.textContent = `Today: ${formatCost(todayCost)}`;
+    if (costText) costText.textContent = `Today: ${formatMoney(todayCost)}`;
 
     const elLast = document.getElementById('ccb-stat-last');
     if (elLast) {
-      elLast.textContent = lastLog ? formatCost(lastLog.cost) : '$0.000';
+      elLast.textContent = lastLog ? formatMoney(lastLog.cost) : formatMoney(0);
       document.getElementById('ccb-stat-last-tok').textContent = lastLog
         ? `${formatK(lastLog.inputTokens)} in / ${formatK(lastLog.outputTokens)} out`
         : '0 in / 0 out';
-      document.getElementById('ccb-stat-chat').textContent = formatCost(chatCost);
+      document.getElementById('ccb-stat-chat').textContent = formatMoney(chatCost);
       document.getElementById('ccb-stat-chat-turns').textContent = `${chatLogs.length} turns`;
-      document.getElementById('ccb-stat-today').textContent = formatCost(todayCost);
+      document.getElementById('ccb-stat-today').textContent = formatMoney(todayCost);
       document.getElementById('ccb-stat-cache-rate').textContent =
         totalInToday > 0 ? `Avg cache: ${avgCachePct}%` : 'Cache: —';
     }
   }
 
-  // Hook 1: Exact prompt assembly before API request (ignores dry runs)
   async function onPromptReady(eventData) {
     if (!eventData || eventData.dryRun || !Array.isArray(eventData.chat)) return;
 
     const currentMsgs = eventData.chat.map(m => `${m.role}:${flattenContent(m.content)}`);
 
-    // Match longest unchanged message prefix against the previous turn
     let matchedCount = 0;
     const minLen = Math.min(lastPromptMessages.length, currentMsgs.length);
     while (matchedCount < minLen && lastPromptMessages[matchedCount] === currentMsgs[matchedCount]) {
@@ -348,7 +363,6 @@
     };
   }
 
-  // Hook 2: AI reply received -> count output tokens & log spend
   async function onMessageReceived(messageIndex) {
     const ctx = getCtx();
     const msg = ctx.chat?.[messageIndex];
@@ -359,7 +373,9 @@
       : await countTokensSafe(msg.mes || '');
 
     if (pendingTurn) {
-      const cost = calcCost(pendingTurn.uncachedTokens, pendingTurn.cachedTokens, outputTokens);
+      const cost = calcCostUsd(pendingTurn.uncachedTokens, pendingTurn.cachedTokens, outputTokens);
+      const totalAfterReply = pendingTurn.inputTokens + outputTokens;
+
       usageLogs.push({
         ...pendingTurn,
         outputTokens,
@@ -367,10 +383,10 @@
       });
       pendingTurn = null;
       await persistLogs();
+      updateContextBar(totalAfterReply);
     }
 
     renderStats();
-    updateContextBar();
   }
 
   async function init() {
@@ -390,18 +406,22 @@
 
     eventSource.on(events.CHAT_CHANGED, () => {
       lastPromptMessages = [];
+      lastKnownContextTokens = 0;
       pendingTurn = null;
       setCacheBadge('idle');
       updateContextBar();
       renderStats();
     });
 
-    eventSource.on(events.MESSAGE_DELETED, () => updateContextBar());
-    eventSource.on(events.MESSAGE_EDITED, () => updateContextBar());
+    eventSource.on(events.MESSAGE_DELETED, () => {
+      lastKnownContextTokens = 0;
+      updateContextBar();
+    });
+
+    eventSource.on(events.SETTINGS_UPDATED, () => updateContextBar());
   }
 
   jQuery(() => {
-    // Wait briefly so SillyTavern's main UI finishes mounting
     setTimeout(init, 600);
   });
 })();
