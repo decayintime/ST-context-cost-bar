@@ -1,0 +1,11 @@
+{
+  "display_name": "Context & Cost Bar",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Custom QoL",
+  "version": "1.0.0",
+  "auto_update": false
+}
